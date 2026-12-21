@@ -4,46 +4,96 @@ on:
   workflow_dispatch:
     inputs:
       docker_images:
-        description: '请填写docker镜像名称，多个用英文逗号分开'
+        description: '请填写 docker 镜像名称，多个用英文逗号分开'
         required: true
         default: 'alpine:latest,alpine/curl,busybox:stable-glibc'
+
+# 创建和更新 Release 必需
+permissions:
+  contents: write
+
+# 避免多个任务同时操作同一个固定 tag 的 Release
+concurrency:
+  group: docker-images-arm64-release
+  cancel-in-progress: false
 
 jobs:
   pull_and_package:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Pull Docker Images and Package
+        env:
+          # 通过环境变量传入，避免直接把用户输入插入 shell 脚本
+          DOCKER_IMAGES: ${{ inputs.docker_images }}
         run: |
-          images="${{ github.event.inputs.docker_images }}"
-          IFS=',' read -r -a image_array <<< "$images"
-          for image in "${image_array[@]}"; do
-            docker pull "${image}" --platform "linux/arm64"
+          set -euo pipefail
+
+          IFS=',' read -r -a image_array <<< "$DOCKER_IMAGES"
+          count=0
+
+          for raw_image in "${image_array[@]}"; do
+            # 去掉镜像名两端可能存在的空格
+            image="$(printf '%s' "$raw_image" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+
+            if [ -z "$image" ]; then
+              continue
+            fi
+
+            count=$((count + 1))
+            echo "::group::Pull and package $image"
+
+            if ! docker pull --platform linux/arm64 "$image"; then
+              echo "::error::拉取失败：$image。请检查镜像名/tag 是否存在、是否支持 linux/arm64，以及是否被 Docker Hub 限流。"
+              exit 1
+            fi
+
+            docker image inspect "$image" \
+              --format 'OS={{.Os}} Architecture={{.Architecture}}'
+
             image_name="${image//\//_}"
             image_name="${image_name//:/_}"
-            docker save "${image}" -o "${image_name}-arm64.tar"
-            gzip -c "${image_name}-arm64.tar" > "${image_name}-arm64.tar.gz"
-            rm "${image_name}-arm64.tar"
+            image_name="${image_name//@/_}"
+
+            tar_file="${image_name}-arm64.tar"
+
+            docker save "$image" -o "$tar_file"
+            # 生成 .tar.gz，并自动删除原 .tar 文件
+            gzip -f "$tar_file"
+
+            echo "::endgroup::"
           done
 
-      - name: List generated files (debug step)
-        run: |
-          echo "Preparing docker images list (.tar.gz) files:"
-          find $GITHUB_WORKSPACE -name "*.tar.gz"
-          release_name=$(TZ="Asia/Shanghai" date +'%Y-%m-%d %H:%M Build')
-          echo "RELEASE_NAME=$release_name" >> $GITHUB_ENV
+          if [ "$count" -eq 0 ]; then
+            echo "::error::没有提供有效的 Docker 镜像"
+            exit 1
+          fi
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@master
+          echo "Generated assets:"
+          find "$GITHUB_WORKSPACE" -maxdepth 1 \
+            -name '*.tar.gz' -printf '%f (%s bytes)\n'
+
+      - name: Prepare release metadata
+        id: meta
+        run: |
+          release_name="$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M Build')"
+          echo "release_name=$release_name" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2.1.0
         with:
           tag_name: DockerTarBuilder-ARM64
-          name: ${{ env.RELEASE_NAME }} for ARM64
+          name: ${{ steps.meta.outputs.release_name }} for ARM64
           body: |
             [![Github](https://img.shields.io/badge/RELEASE:DockerTarBuilder-123456?logo=github&logoColor=fff&labelColor=green&style=for-the-badge)](https://www.bilibili.com/video/BV1EZ421M7mL) [![Github](https://img.shields.io/badge/国内加速站下载-FC7C0D?logo=github&logoColor=fff&labelColor=000&style=for-the-badge)](https://wkdaily.cpolar.top/archives/1)
+
             ### How to use? For example
-            `docker load -i alpine_latest.tar.gz `
+            ```bash
+            docker load -i alpine_latest-arm64.tar.gz
+            ```
+
             ### Video teaching
             [![Bilibili](https://img.shields.io/badge/Bilibili-123456?logo=bilibili&logoColor=fff&labelColor=fb7299)](https://www.bilibili.com/video/BV1yyq6YREdF)
           draft: false
@@ -52,10 +102,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Docker images as release assets
-        uses: softprops/action-gh-release@v2.1.0
-        with:
-          tag_name: DockerTarBuilder-ARM64
-          files: ${{ github.workspace }}/*.tar.gz
-          token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          assets=("${GITHUB_WORKSPACE}"/*.tar.gz)
+
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::没有找到任何 .tar.gz 文件"
+            exit 1
+          fi
+
+          # --clobber：重复运行时覆盖同名 Release Asset
+          gh release upload DockerTarBuilder-ARM64 \
+            "${assets[@]}" \
+            --clobber
